@@ -344,3 +344,27 @@ test('原生调用：契约点所在回复之前的历史改过，不接', async
     assert.equal(loop.carryInto(structuredClone(raw2)), false);
     assert.equal(t.rows.findLast(row => row.type === 'carry_skipped').reason, 'history_changed');
 });
+
+test('request-start wait notification precedes checkpoint completion and is absent below the threshold', { timeout: 5000 }, async () => {
+    const gate = deferred();
+    const t = setup({ fetch: () => gate.promise.then(() => archiveStream()) });
+    const loop = t.make();
+    const messages = [SYSTEM, { role: 'user', content: 'previous' },
+        { role: 'assistant', content: '字'.repeat(60000) }, { role: 'user', content: 'next' }];
+    loop.noteRequestIn(messages);
+    let waits = 0;
+    const pending = loop.atRequestStart({ body: { model: 'm', messages }, messages,
+        onWait: () => { waits++; } });
+    assert.equal(waits, 1);
+    assert.equal(t.rows.some(row => row.type === 'checkpoint'), false);
+    gate.resolve();
+    await pending;
+    assert.equal(waits, 1);
+    assert.equal(t.rows.findLast(row => row.type === 'wait').ready, true);
+
+    const small = [SYSTEM, { role: 'user', content: 'short' }];
+    const next = t.make();
+    next.noteRequestIn(small);
+    assert.equal(await next.atRequestStart({ body: { model: 'm', messages: small }, messages: small,
+        onWait: () => assert.fail('short requests must not open SSE early') }), false);
+});
