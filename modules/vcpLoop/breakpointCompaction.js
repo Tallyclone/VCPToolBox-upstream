@@ -6,6 +6,21 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
+const { Agent } = require('undici');
+
+// 仅供断点压缩复用，不修改全局 Dispatcher。
+// 响应头等待和 SSE 读取共用 sendCheckpoint 的单次总时限，避免默认 300 秒提前截断。
+const checkpointDispatcher = new Agent({
+    headersTimeout: 0,
+    bodyTimeout: 0,
+    connect: { timeout: 15_000 },
+});
+
+// 只保留异常类型和机器错误码，不记录原始异常消息、请求正文、URL 或凭据。
+function checkpointErrorTag(value) {
+    return typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(value)
+        ? value : null;
+}
 const { estimateBodyTokens, isRealUserMessage, promptTokensFromUsage } = require('../contextBudget');
 const { CHECKPOINT_PROMPT, validateCheckpoint, continuationMessage } = require('./breakpointCompactionPrompt');
 
@@ -350,11 +365,13 @@ async function sendCheckpoint(upstream, body, timeoutMs, fetchCheckpoint) {
     const signals = upstream.signal ? [upstream.signal, timeout.signal] : [timeout.signal];
     const signal = AbortSignal.any(signals);
     const timer = setTimeout(() => timeout.abort(), timeoutMs);
+    let phase = 'await_headers';
 
     try {
         signal.throwIfAborted();
         const response = await fetchCheckpoint(upstream.apiUrl + '/v1/chat/completions', {
             method: 'POST',
+            dispatcher: checkpointDispatcher,
             headers: {
                 'Content-Type': 'application/json',
                 Authorization: 'Bearer ' + upstream.apiKey,
@@ -365,14 +382,22 @@ async function sendCheckpoint(upstream, body, timeoutMs, fetchCheckpoint) {
         if (!response.ok) {
             await response.body?.cancel().catch(() => {});
             signal.throwIfAborted();
-            return { result: 'http_' + response.status };
+            return { result: 'http_' + response.status, phase: 'http_status' };
         }
 
+        phase = 'read_stream';
         const output = await readCheckpointStream(response.body);
         signal.throwIfAborted();
-        return { ...output, result: checkpointResult(output) };
-    } catch {
-        return { result: upstream.signal?.aborted ? 'aborted' : timeout.signal.aborted ? 'timeout' : 'network' };
+        phase = 'validate';
+        return { ...output, result: checkpointResult(output), phase };
+    } catch (error) {
+        const result = upstream.signal?.aborted ? 'aborted' : timeout.signal.aborted ? 'timeout' : 'network';
+        return {
+            result, phase,
+            errorName: checkpointErrorTag(error?.name),
+            errorCode: checkpointErrorTag(error?.cause?.code ?? error?.code),
+            causeName: checkpointErrorTag(error?.cause?.name),
+        };
     } finally {
         clearTimeout(timer);
     }
@@ -526,9 +551,21 @@ function createLoopCompaction({ env = process.env, model = null, requestId, chat
 
         let output = { result: 'aborted' };
         const attemptResults = [];
+        const attemptDetails = [];
         for (let index = 0; index < 2 && !target.signal?.aborted; index++) {
+            const attemptStartedAt = now();
             output = await sendCheckpoint(target, serialized, config.timeoutMs, fetchCheckpoint);
             attemptResults.push(output.result);
+            attemptDetails.push({
+                attempt: index + 1,
+                result: output.result,
+                phase: output.phase,
+                elapsedMs: now() - attemptStartedAt,
+                timeoutMs: config.timeoutMs,
+                ...(output.errorName ? { errorName: output.errorName } : {}),
+                ...(output.errorCode ? { errorCode: output.errorCode } : {}),
+                ...(output.causeName ? { causeName: output.causeName } : {}),
+            });
             if (output.result === 'success' || output.result === 'aborted') break;
         }
         const elapsedMs = now() - startedAt;
@@ -563,7 +600,7 @@ function createLoopCompaction({ env = process.env, model = null, requestId, chat
 
         if (!success) checkpointFailed = true;
         emit('checkpoint', {
-            k, B, model: observedModel, upstreamModel: body.model ?? null, elapsedMs, result, attemptResults, saved,
+            k, B, model: observedModel, upstreamModel: body.model ?? null, elapsedMs, result, attemptResults, attemptDetails, saved,
             prompt, cached, completion,
             reasoning: tokens(usage?.completion_tokens_details?.reasoning_tokens)
                 ?? tokens(usage?.output_tokens_details?.reasoning_tokens) ?? tokens(usage?.reasoning_tokens),
